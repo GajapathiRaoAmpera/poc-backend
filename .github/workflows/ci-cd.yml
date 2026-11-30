@@ -59,10 +59,11 @@ jobs:
         run: az containerapp update -n poc-backend-api -g "$RG" --image "$IMAGE"
 
       # Same image, different command. min=max=1 replicas so it polls MongoDB forever.
+      # `--args=-mapp.worker` is `python -m app.worker`: az's parser rejects a separate "-m" value.
       - name: Deploy worker
         run: |
           az containerapp update -n poc-backend-worker -g "$RG" --image "$IMAGE" \
-            --command python --args "-m" "app.worker"
+            --command python --args=-mapp.worker
 
       - name: Smoke test
         run: |
