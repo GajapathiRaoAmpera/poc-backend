@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
-# One image, two roles on Cloud Run:
-#   API    (service):     default CMD
-#   worker (worker pool): command override `python -m app.worker`
+# One image, two Azure Container Apps:
+#   API    (poc-backend-api):    default CMD
+#   worker (poc-backend-worker): command override `python -m app.worker`
 # Both stages must use the same Python image: the venv's interpreter symlinks into it.
 ARG PYTHON_IMAGE=python:3.12-slim
 
@@ -24,5 +24,5 @@ COPY --from=builder /app/.venv /app/.venv
 COPY app ./app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 USER app
-# Cloud Run sets $PORT (8080). exec so uvicorn gets SIGTERM directly.
+# Listens on $PORT, default 8080 (the Container App's ingress target port). exec so uvicorn gets SIGTERM.
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]

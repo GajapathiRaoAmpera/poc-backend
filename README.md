@@ -117,71 +117,57 @@ uv run pytest
 uv run ruff check .
 ```
 
-## Deploy (Cloud Run)
+## Deploy (Azure Container Apps)
 
 [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml): every PR/push runs ruff + pytest; a push to
-`main` builds the [`Dockerfile`](Dockerfile) (multi-stage, non-root) and deploys one image twice:
+`main` builds the [`Dockerfile`](Dockerfile) (multi-stage, non-root), pushes it to Azure Container Registry
+and deploys one image twice:
 
-- **API** → Cloud Run service `poc-backend-api` (public URL, scales to zero).
-- **Worker** → Cloud Run worker pool `poc-backend-worker` (1 always-on instance running
-  `python -m app.worker`; a normal service would freeze it between requests).
+- **API** → Container App `poc-backend-api` (external ingress, port 8080, scales 0–1).
+- **Worker** → Container App `poc-backend-worker` (no ingress, min = max = 1 replica, command
+  `python -m app.worker`; scaling to zero would stop it polling MongoDB).
+
+Then it curls `/api/v1/health`. Env vars, secrets, scale and registry access live on the apps; the
+pipeline only ships the new image.
 
 Clients: web sets `BACKEND_URL=<API URL>` on the Next.js host (it proxies `/api/*`); mobile builds with
-`--dart-define=API_URL=<API URL>`. Set `APP_ORIGIN` to the web app's public URL or browser writes get 403.
+`--dart-define=API_URL=<API URL>`. Set `APP_ORIGIN` to the web app's public URL or browser writes get 403
+(until the web app exists, use the API URL so `/docs` works).
 
 Local check: `docker build -t poc-backend .` then
 `docker run --env-file .env -e PORT=8080 -p 8080:8080 poc-backend` (worker: append `python -m app.worker`).
 
-One-time setup (replace `PROJECT`, `REGION`, `OWNER/REPO`):
+### One-time Azure setup (portal)
 
-```bash
-gcloud config set project PROJECT
-gcloud services enable run.googleapis.com artifactregistry.googleapis.com \
-  secretmanager.googleapis.com iamcredentials.googleapis.com
-gcloud artifacts repositories create poc-backend --repository-format docker --location REGION
+All in one region and resource group (e.g. Central India, `poc-rg`):
 
-# Secrets (all three must exist; the deploy references them)
-printf '%s' 'mongodb+srv://...' | gcloud secrets create mongodb-uri --data-file=-
-printf '%s' 'gsk_...'           | gcloud secrets create groq-api-key --data-file=-
-printf '%s' 'AIza...'           | gcloud secrets create gemini-api-key --data-file=-
-
-# Runtime identity (what the containers run as): may read secrets only
-gcloud iam service-accounts create poc-runtime
-gcloud projects add-iam-policy-binding PROJECT \
-  --member serviceAccount:poc-runtime@PROJECT.iam.gserviceaccount.com --role roles/secretmanager.secretAccessor
-
-# Deploy identity (what GitHub Actions runs as)
-gcloud iam service-accounts create poc-deployer
-for role in run.admin artifactregistry.writer iam.serviceAccountUser; do
-  gcloud projects add-iam-policy-binding PROJECT \
-    --member serviceAccount:poc-deployer@PROJECT.iam.gserviceaccount.com --role roles/$role
-done
-
-# Let only this GitHub repo impersonate the deployer (Workload Identity Federation, no key file)
-gcloud iam workload-identity-pools create github --location global
-gcloud iam workload-identity-pools providers create-oidc github --location global \
-  --workload-identity-pool github --issuer-uri https://token.actions.githubusercontent.com \
-  --attribute-mapping google.subject=assertion.sub,attribute.repository=assertion.repository \
-  --attribute-condition "assertion.repository == 'OWNER/REPO'"
-gcloud iam service-accounts add-iam-policy-binding poc-deployer@PROJECT.iam.gserviceaccount.com \
-  --role roles/iam.workloadIdentityUser \
-  --member "principalSet://iam.googleapis.com/projects/$(gcloud projects describe PROJECT --format 'value(projectNumber)')/locations/global/workloadIdentityPools/github/attribute.repository/OWNER/REPO"
-```
+1. **Database:** Azure DocumentDB (free tier) or MongoDB Atlas. Networking must allow Azure services
+   (Container Apps has no fixed outbound IP).
+2. **Container registry** (Basic), e.g. `pocacrgm`.
+3. **Container App `poc-backend-api`** in a new Consumption environment, quickstart image, ingress
+   external, target port **8080**. Secrets `mongodb-uri`, `groq-api-key`, `gemini-api-key`; env vars
+   `ENVIRONMENT=production`, `APP_ORIGIN`, `MONGODB_DB=ampera`, `LLM_PROVIDER=groq` and
+   `MONGODB_URI` / `GROQ_API_KEY` / `GEMINI_API_KEY` referencing the secrets. 0.5 CPU / 1 Gi, scale 0–1.
+4. **Container App `poc-backend-worker`**: same environment, secrets and env vars, ingress **off**,
+   0.25 CPU / 0.5 Gi, scale 1–1. (The pipeline sets its command.)
+5. **Registry pull, for each app:** Identity → System assigned On; registry → Access control (IAM) →
+   **AcrPull** for the app's identity; app → Registries → add the registry with the system identity.
+6. **Deploy identity for GitHub:** Managed Identities → create `poc-github-deployer` → Federated
+   credentials → GitHub Actions (this repo, branch `main`) → Azure role assignments: **Contributor** on
+   the resource group, **AcrPush** on the registry.
 
 GitHub → Settings → Secrets and variables → Actions → **Variables**:
 
 | Variable | Example |
 |---|---|
-| `GCP_PROJECT_ID` | `my-project` |
-| `GCP_REGION` | `asia-south1` |
-| `GCP_WIF_PROVIDER` | `projects/<number>/locations/global/workloadIdentityPools/github/providers/github` |
-| `GCP_DEPLOY_SA` | `poc-deployer@my-project.iam.gserviceaccount.com` |
-| `GCP_RUNTIME_SA` | `poc-runtime@my-project.iam.gserviceaccount.com` |
-| `APP_ORIGIN` | `https://app.example.com` (the web app's URL) |
-| `MONGODB_DB` | `ampera` |
+| `AZURE_CLIENT_ID` | `poc-github-deployer` → Overview → Client ID |
+| `AZURE_TENANT_ID` | Microsoft Entra ID → Overview → Tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Subscriptions → Subscription ID |
+| `AZURE_RG` | `poc-rg` |
+| `AZURE_ACR_NAME` | `pocacrgm` (no `.azurecr.io`) |
 
-MongoDB Atlas → Network Access: Cloud Run has no fixed outbound IP, so allow `0.0.0.0/0` (relies on the
-DB password) or add a VPC connector + Cloud NAT static IP and allow only that.
+**First super admin** (empty database): `poc-backend-api` → Monitoring → Console → `/bin/sh` →
+`python -m app.cli create-superadmin --email you@example.com` (prompts for the password).
 
 ## Known limitations (Foundation release)
 
