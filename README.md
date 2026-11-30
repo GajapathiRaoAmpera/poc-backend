@@ -154,7 +154,9 @@ All in one region and resource group (e.g. Central India, `poc-rg`):
    **AcrPull** for the app's identity; app → Registries → add the registry with the system identity.
 6. **Deploy identity for GitHub:** Managed Identities → create `poc-github-deployer` → Federated
    credentials → GitHub Actions (this repo, branch `main`) → Azure role assignments: **Contributor** on
-   the resource group, **AcrPush** on the registry.
+   the resource group, **AcrPush** on the registry. GitHub's token subject includes the owner and repo
+   IDs: `repo:<owner>@<owner-id>/<repo>@<repo-id>:ref:refs/heads/main`. If login fails with
+   `AADSTS700213`, copy the "subject claim" printed by the `azure/login` step into the credential.
 
 GitHub → Settings → Secrets and variables → Actions → **Variables**:
 
